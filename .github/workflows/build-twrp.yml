@@ -1,0 +1,841 @@
+# CI-only TWRP (twrp-16.0) builder for Xiaomi POCO X5 Pro 5G (redwood)
+# Tracks external device tree (default: sileshn/android_device_xiaomi_redwood-twrp)
+name: Build TWRP (redwood)
+
+on:
+  workflow_dispatch:
+    inputs:
+      device_tree_url:
+        description: "TWRP device tree git URL"
+        required: false
+        type: string
+        default: "https://github.com/sileshn/android_device_xiaomi_redwood-twrp.git"
+      device_tree_branch:
+        description: "TWRP device tree branch"
+        required: false
+        type: string
+        default: "twrp-16.0"
+      vendor_boot_url:
+        description: "Optional direct URL to your ROM's vendor_boot.img (produces twrp-vendor_boot.img)"
+        required: false
+        type: string
+        default: ""
+      android_release:
+        description: "Optional override for ro.build.version.release (mktwrp --release)"
+        required: false
+        type: string
+        default: ""
+      security_patch:
+        description: "Optional override for ro.build.version.security_patch (mktwrp --patch)"
+        required: false
+        type: string
+        default: ""
+      vendor_security_patch:
+        description: "Optional override for ro.vendor.build.security_patch (mktwrp --vendor-patch)"
+        required: false
+        type: string
+        default: ""
+      upload_release:
+        description: "Publish built image(s) as a GitHub Release"
+        required: false
+        type: boolean
+        default: false
+      use_ccache:
+        description: "Enable persistent 3 GiB ccache across runs"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-twrp-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Pre-flight device tree check
+    runs-on: ubuntu-24.04
+    outputs:
+      tree_sha: ${{ steps.clone.outputs.tree_sha }}
+      tree_url: ${{ steps.clone.outputs.tree_url }}
+      tree_branch: ${{ steps.clone.outputs.tree_branch }}
+    steps:
+      - name: Clone external TWRP device tree
+        id: clone
+        env:
+          TREE_URL: ${{ inputs.device_tree_url || 'https://github.com/sileshn/android_device_xiaomi_redwood-twrp.git' }}
+          TREE_BRANCH: ${{ inputs.device_tree_branch || 'twrp-16.0' }}
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          git clone --depth=1 --branch "$TREE_BRANCH" "$TREE_URL" device_tree
+          cd device_tree
+          TREE_SHA=$(git rev-parse --short=7 HEAD)
+          echo "Tracked tree: ${TREE_URL} @ ${TREE_BRANCH} (${TREE_SHA})"
+          echo "tree_sha=${TREE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "tree_url=${TREE_URL}" >> "$GITHUB_OUTPUT"
+          echo "tree_branch=${TREE_BRANCH}" >> "$GITHUB_OUTPUT"
+
+          for f in \
+            AndroidProducts.mk \
+            BoardConfig.mk \
+            twrp_redwood.mk \
+            recovery.fstab \
+            vendorsetup.sh \
+            patches/apply.sh \
+            tools/mktwrp.py; do
+            test -f "$f" || { echo "::error::Missing required file: $f"; exit 1; }
+          done
+          grep -q 'twrp_redwood-bp2a-eng' AndroidProducts.mk
+          ls -1 patches/bootable/recovery/*.patch
+          python3 -m py_compile tools/mktwrp.py
+          bash -n patches/apply.sh
+          echo "Pre-flight checks PASSED."
+
+  build:
+    name: Build vendor_ramdisk.img
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    outputs:
+      has_vendor_boot: ${{ steps.patch_vb.outputs.has_vendor_boot }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+
+    steps:
+      - name: Set build metadata
+        id: meta
+        env:
+          TREE_SHA: ${{ needs.preflight.outputs.tree_sha }}
+        run: |
+          ARTIFACT_DIR="$(dirname "$GITHUB_WORKSPACE")/artifacts"
+          echo "release_tag=twrp-16.0-${GITHUB_RUN_NUMBER}-${TREE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "ARTIFACT_DIR=${ARTIFACT_DIR}" >> "$GITHUB_ENV"
+
+      - name: Notify Telegram (build started)
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TREE_URL: ${{ needs.preflight.outputs.tree_url }}
+          TREE_BRANCH: ${{ needs.preflight.outputs.tree_branch }}
+          TREE_SHA: ${{ needs.preflight.outputs.tree_sha }}
+          VENDOR_BOOT_URL: ${{ inputs.vendor_boot_url }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TG_BOT_TOKEN:-}" ] || [ -z "${TG_CHAT_ID:-}" ]; then
+            echo "Telegram secrets not configured; skipping start notification."
+            exit 0
+          fi
+          MODE="vendor_ramdisk.img only"
+          if [ -n "${VENDOR_BOOT_URL:-}" ]; then
+            MODE="vendor_ramdisk.img + twrp-vendor_boot.img"
+          fi
+          MSG="TWRP build started (redwood / ${TREE_BRANCH})"$'\n'"Builder Run #${GITHUB_RUN_NUMBER}"$'\n'"Tree: ${TREE_URL} (${TREE_SHA})"$'\n'"CPU: $(nproc --all) cores | Mode: ${MODE}"$'\n'"${RUN_URL}"
+          curl -fsS -o /dev/null \
+            "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TG_CHAT_ID}" \
+            --data-urlencode "text=${MSG}" \
+            --data-urlencode "disable_web_page_preview=true" || echo "::warning::Failed to send Telegram start message"
+
+      - name: Free runner disk space
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: |
+          echo "=== Before cleanup ==="
+          df -h
+          sudo swapoff -a 2>/dev/null || true
+          sudo rm -f /mnt/swapfile /swapfile || true
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache \
+            /usr/local/share/boost \
+            /usr/local/share/powershell \
+            /usr/local/graalvm \
+            /usr/share/swift \
+            /opt/az \
+            /usr/local/julia* \
+            /usr/local/.ghcup \
+            /usr/share/miniconda \
+            /usr/lib/llvm* \
+            /usr/lib/jvm \
+            /usr/lib/google-cloud-sdk \
+            /usr/local/aws-cli \
+            /usr/local/aws-sam-cli \
+            /opt/microsoft \
+            /opt/google \
+            /usr/lib/firefox \
+            /usr/share/fonts \
+            /usr/share/doc \
+            /usr/local/share/man \
+            /var/cache/apt/archives/* || true
+          sudo docker system prune --all --force --volumes 2>/dev/null || true
+          sudo apt-get clean || true
+
+          ROOT_AVAIL=$(df -B1 --output=avail / | tail -1 | tr -dc '0-9')
+          MNT_AVAIL=0
+          if [ -d /mnt ]; then
+            MNT_AVAIL=$(df -B1 --output=avail /mnt | tail -1 | tr -dc '0-9')
+          fi
+          if [ "${MNT_AVAIL:-0}" -gt "${ROOT_AVAIL:-0}" ]; then
+            CHOSEN_TWRP="/mnt/twrp"
+          else
+            CHOSEN_TWRP="$(dirname "$GITHUB_WORKSPACE")/twrp"
+          fi
+          echo "TWRP_DIR=${CHOSEN_TWRP}" >> "$GITHUB_ENV"
+          echo "Selected TWRP_DIR=${CHOSEN_TWRP} (root=${ROOT_AVAIL}B, mnt=${MNT_AVAIL}B)"
+
+          echo "=== After cleanup ==="
+          df -h
+          free -h
+
+          if [ -n "${TG_BOT_TOKEN:-}" ] && [ -n "${TG_CHAT_ID:-}" ]; then
+            DF_TXT=$(df -h / | sed 's/  */ /g')
+            MEM_TXT=$(free -h | sed 's/  */ /g')
+            MSG="TWRP Builder Run #${GITHUB_RUN_NUMBER} after cleanup:"$'\n'"${MEM_TXT}"$'\n'"${DF_TXT}"
+            curl -fsS -o /dev/null \
+              "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TG_CHAT_ID}" \
+              --data-urlencode "text=${MSG}" \
+              --data-urlencode "disable_web_page_preview=true" || true
+          fi
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc binutils bison build-essential ca-certificates ccache cpio curl flex \
+            g++-multilib gcc-multilib git gnupg gperf \
+            lib32z1-dev libc6-dev-i386 libelf-dev libgl1-mesa-dev \
+            libncurses-dev libssl-dev libxml2-utils \
+            lz4 lzop pngcrush python-is-python3 python3 \
+            rsync schedtool squashfs-tools unzip xsltproc \
+            zip zlib1g-dev zstd
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+          sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
+          sudo chmod a+rx /usr/local/bin/repo
+          repo --version
+
+      - name: Clone external TWRP device tree
+        env:
+          TREE_URL: ${{ needs.preflight.outputs.tree_url }}
+          TREE_BRANCH: ${{ needs.preflight.outputs.tree_branch }}
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          rm -rf "$GITHUB_WORKSPACE/device_tree"
+          git clone --depth=1 --branch "$TREE_BRANCH" "$TREE_URL" "$GITHUB_WORKSPACE/device_tree"
+          git -C "$GITHUB_WORKSPACE/device_tree" log -1 --oneline
+
+      - name: Sync TWRP-Test twrp-16.0 source (full --depth=1 sync)
+        id: sync
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --global color.ui false
+          git config --global gc.auto 0
+
+          sudo mkdir -p "$TWRP_DIR"
+          sudo chown "$(id -u):$(id -g)" "$TWRP_DIR"
+          cd "$TWRP_DIR"
+
+          repo init --depth=1 \
+            -u https://github.com/TWRP-Test/platform_manifest_twrp_aosp.git \
+            -b twrp-16.0 \
+            --no-clone-bundle
+
+          # Exclude macOS-only bazel prebuilt (never used on Linux build host)
+          mkdir -p .repo/local_manifests
+          cat > .repo/local_manifests/slim.xml <<'XML'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <manifest>
+            <remove-project path="prebuilts/bazel/darwin-x86_64" />
+          </manifest>
+          XML
+
+          (
+            while true; do
+              sleep 30
+              echo "[sync heartbeat $(date -u +%H:%M:%S)] total=$(du -sh . 2>/dev/null | cut -f1) repo=$(du -sh .repo 2>/dev/null | cut -f1) free=$(df -h . | awk 'NR==2{print $4}')"
+            done
+          ) &
+          HB_PID=$!
+          trap 'kill $HB_PID 2>/dev/null || true' EXIT
+
+          JOBS="$(nproc --all)"
+          echo "Running full repo sync with -j${JOBS} (--depth=1, --no-clone-bundle, --no-tags, --optimized-fetch)..."
+          for attempt in 1 2 3; do
+            if repo sync -c -j"${JOBS}" --no-clone-bundle --no-tags --force-sync --no-repo-verify --optimized-fetch; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::repo sync failed after 3 attempts"
+              exit 1
+            fi
+            echo "::warning::repo sync failed (attempt ${attempt}/3), retrying in 10s..."
+            sleep 10
+          done
+
+          kill "$HB_PID" 2>/dev/null || true
+          trap - EXIT
+
+          # Prune unused darwin/windows host dirs only (never prune linux-x86 clang/rust:
+          # twrp-16.0 bindgen pins older versions such as clang-r530567 for libclang.so).
+          python3 - <<'PY'
+          import os, shutil
+
+          for cur, dirs, _ in os.walk("prebuilts"):
+              for d in list(dirs):
+                  if d in ("darwin-x86", "darwin-x86_64", "windows-x86", "windows-x86_64"):
+                      full = os.path.join(cur, d)
+                      print(f"pruning foreign host dir: {full}", flush=True)
+                      shutil.rmtree(full, ignore_errors=True)
+                      dirs.remove(d)
+          PY
+
+          echo "=== Remaining clang & rust sizes ==="
+          du -sh "$TWRP_DIR/prebuilts/clang/host/linux-x86"/* "$TWRP_DIR/prebuilts/rust/linux-x86"/* 2>/dev/null || true
+          echo "=== Disk after full sync ==="
+          df -h
+          TREE_SZ=$(du -sh "$TWRP_DIR" 2>/dev/null | awk '{print $1}' || echo "?")
+          echo "Tree size: ${TREE_SZ}"
+
+          if [ -n "${TG_BOT_TOKEN:-}" ] && [ -n "${TG_CHAT_ID:-}" ]; then
+            DF_TXT=$(df -h / | sed 's/  */ /g')
+            MSG="TWRP Builder Run #${GITHUB_RUN_NUMBER} full sync COMPLETE (tree=${TREE_SZ}):"$'\n'"${DF_TXT}"
+            curl -fsS -o /dev/null \
+              "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TG_CHAT_ID}" \
+              --data-urlencode "text=${MSG}" \
+              --data-urlencode "disable_web_page_preview=true" || true
+          fi
+
+      - name: Stage device tree, apply redwood patches, and remove .repo
+        run: |
+          set -euo pipefail
+          DEST="$TWRP_DIR/device/xiaomi/redwood"
+          rm -rf "$DEST"
+          mkdir -p "$DEST"
+          rsync -a --exclude='.git' --exclude='.github' "$GITHUB_WORKSPACE/device_tree/" "$DEST/"
+          cd "$TWRP_DIR"
+          bash device/xiaomi/redwood/patches/apply.sh
+
+          echo "=== Removing .repo to maximize free disk space for build ==="
+          rm -rf "$TWRP_DIR/.repo" "$TWRP_DIR/bootable/recovery/.git" "$TWRP_DIR/build/make/.git" "$TWRP_DIR/build/soong/.git" || true
+          df -h
+
+      - name: Configure swap space (post-sync)
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: |
+          AVAIL_GB=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          SWAP_MB=$(free -m | awk '/^Swap:/ {print $2}')
+          echo "Available disk on /: ${AVAIL_GB} GiB, current swap: ${SWAP_MB} MiB"
+          if [ "${SWAP_MB:-0}" -lt 20000 ]; then
+            if [ "${AVAIL_GB:-0}" -ge 45 ]; then
+              SWAP_SZ="24G"
+              SWAP_MB_CREATE=24576
+            elif [ "${AVAIL_GB:-0}" -ge 30 ]; then
+              SWAP_SZ="16G"
+              SWAP_MB_CREATE=16384
+            elif [ "${AVAIL_GB:-0}" -ge 16 ]; then
+              SWAP_SZ="8G"
+              SWAP_MB_CREATE=8192
+            elif [ "${AVAIL_GB:-0}" -ge 12 ]; then
+              SWAP_SZ="6G"
+              SWAP_MB_CREATE=6144
+            elif [ "${AVAIL_GB:-0}" -ge 8 ]; then
+              SWAP_SZ="4G"
+              SWAP_MB_CREATE=4096
+            else
+              SWAP_SZ=""
+            fi
+            if [ -n "$SWAP_SZ" ]; then
+              echo "Creating ${SWAP_SZ} swapfile..."
+              sudo fallocate -l "$SWAP_SZ" /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count="$SWAP_MB_CREATE" status=none
+              sudo chmod 600 /swapfile
+              sudo mkswap /swapfile
+              sudo swapon /swapfile
+            fi
+          fi
+          # Prefer physical RAM before paging out, keeping the runner heartbeat responsive
+          sudo sysctl -w vm.swappiness=10 2>/dev/null || true
+          free -h
+          df -h /
+          if [ -n "${TG_BOT_TOKEN:-}" ] && [ -n "${TG_CHAT_ID:-}" ]; then
+            MEM_TXT=$(free -h | sed 's/  */ /g')
+            DF_TXT=$(df -h / | sed 's/  */ /g')
+            MSG="TWRP Builder Run #${GITHUB_RUN_NUMBER} starting m -j3 vendorramdisk:"$'\n'"${MEM_TXT}"$'\n'"${DF_TXT}"
+            curl -fsS -o /dev/null \
+              "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TG_CHAT_ID}" \
+              --data-urlencode "text=${MSG}" \
+              --data-urlencode "disable_web_page_preview=true" || true
+          fi
+
+      - name: Restore ccache
+        if: inputs.use_ccache == true
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.ARTIFACT_DIR }}/ccache
+          key: ccache-twrp-16.0-redwood-${{ github.run_id }}
+          restore-keys: |
+            ccache-twrp-16.0-redwood-
+            ccache-twrp-16.0-
+
+      - name: Build vendor_ramdisk.img
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          USE_CCACHE_INPUT: ${{ inputs.use_ccache }}
+        run: |
+          cd "$TWRP_DIR"
+          unset OUT_DIR
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export LC_ALL=C
+          export _JAVA_OPTIONS="-Xmx2g"
+          export GOGC=40
+          export GOMEMLIMIT=11GiB
+          export NINJA_STATUS="[%f/%t %e] "
+          if [ "$USE_CCACHE_INPUT" = "true" ]; then
+            export CCACHE_DIR="$ARTIFACT_DIR/ccache"
+            mkdir -p "$CCACHE_DIR"
+            export USE_CCACHE=1
+            export CCACHE_EXEC=/usr/bin/ccache
+            export CCACHE_MAXSIZE=3G
+            export CCACHE_COMPRESS=1
+            export CCACHE_COMPRESSLEVEL=6
+            export CCACHE_NOHASH_DIR=1
+            export CCACHE_COMPILERCHECK=content
+            export CCACHE_BASEDIR="$(readlink -f "$TWRP_DIR")"
+            ccache -M 3G
+            ccache -z
+          else
+            export USE_CCACHE=0
+          fi
+          set +e
+          source build/envsetup.sh
+          set -e
+          LUNCH_TARGET="twrp_redwood-bp2a-eng"
+          echo "Selected lunch target: $LUNCH_TARGET"
+          set +e
+          lunch "$LUNCH_TARGET"
+          LUNCH_RC=$?
+          set -e
+          if [ "$LUNCH_RC" -ne 0 ]; then
+            echo "::error::lunch $LUNCH_TARGET failed with exit code $LUNCH_RC"
+            exit "$LUNCH_RC"
+          fi
+
+          # Heartbeat every 60s (and Telegram every 5 min) so progress/RAM/disk stay visible
+          (
+            TICK=0
+            while true; do
+              sleep 60
+              TICK=$((TICK + 1))
+              MEM_LINE=$(free -h | awk '/^Mem:/{print "ram="$3"/"$2} /^Swap:/{print "swap="$3"/"$2}' | tr '\n' ' ')
+              DISK_FREE=$(df -h / | awk 'NR==2{print $4}')
+              LOAD=$(cut -d' ' -f1-3 /proc/loadavg)
+              echo "[build heartbeat $(date -u +%H:%M:%S)] ${MEM_LINE}free=${DISK_FREE} load=[${LOAD}]"
+              if [ $((TICK % 5)) -eq 0 ] && [ -n "${TG_BOT_TOKEN:-}" ] && [ -n "${TG_CHAT_ID:-}" ]; then
+                MSG="TWRP Run #${GITHUB_RUN_NUMBER} building (${TICK}m): ${MEM_LINE}free=${DISK_FREE} load=[${LOAD}]"
+                curl -fsS --max-time 15 -o /dev/null \
+                  "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+                  --data-urlencode "chat_id=${TG_CHAT_ID}" \
+                  --data-urlencode "text=${MSG}" \
+                  --data-urlencode "disable_web_page_preview=true" || true
+              fi
+            done
+          ) &
+          HB_PID=$!
+          trap 'kill $HB_PID 2>/dev/null || true' EXIT
+
+          # Use -j3 with nice -n 5: soong_build peaked at 14Gi+19Gi swap (single Go proc),
+          # then ninja dropped to ~6.2Gi RAM / 282Mi swap, leaving headroom for -j3 + 1 free core.
+          set +e
+          nice -n 5 m -j3 vendorramdisk
+          BUILD_RC=$?
+          set -e
+
+          kill "$HB_PID" 2>/dev/null || true
+          trap - EXIT
+          [ "$USE_CCACHE_INPUT" = "true" ] && ccache -s || true
+          echo "=== Disk after build ==="
+          df -h
+          exit "$BUILD_RC"
+
+      - name: Save ccache (even when build fails)
+        if: always() && inputs.use_ccache == true && steps.sync.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.ARTIFACT_DIR }}/ccache
+          key: ccache-twrp-16.0-redwood-${{ github.run_id }}
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: twrp-build-logs-${{ github.run_number }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            ${{ env.TWRP_DIR }}/out/error.log
+            ${{ env.TWRP_DIR }}/out/verbose.log.gz
+            ${{ env.TWRP_DIR }}/out/soong.log
+
+      - name: Verify vendor_ramdisk.img contents and shared libraries
+        run: |
+          set -euo pipefail
+          IMG="$TWRP_DIR/out/target/product/redwood/vendor_ramdisk.img"
+          test -f "$IMG"
+          ls -lh "$IMG"
+
+          python3 - "$IMG" <<'PY'
+          import gzip, os, subprocess, sys, tempfile
+
+          img_path = sys.argv[1]
+          data = open(img_path, 'rb').read()
+          print(f"vendor_ramdisk.img size: {len(data)} bytes ({len(data)/(1024*1024):.2f} MiB)")
+          print(f"magic: {data[:6].hex()}")
+
+          if data.startswith(b'\x02\x21\x4c\x18'):
+              cpio_bytes = subprocess.run(['lz4', '-d', '-c'], input=data, stdout=subprocess.PIPE, check=True).stdout
+              kind = 'lz4-legacy'
+          elif data.startswith(b'\x1f\x8b'):
+              cpio_bytes = gzip.decompress(data)
+              kind = 'gzip'
+          elif data.startswith(b'070701'):
+              cpio_bytes = data
+              kind = 'raw-cpio'
+          else:
+              raise AssertionError(f"Unknown ramdisk compression magic: {data[:4].hex()}")
+
+          print(f"compression={kind}, decompressed cpio={len(cpio_bytes)} bytes")
+
+          entries = {}
+          pos = 0
+          while True:
+              while pos < len(cpio_bytes) and cpio_bytes[pos] == 0:
+                  pos += 1
+              if pos >= len(cpio_bytes):
+                  break
+              cmagic = cpio_bytes[pos:pos+6]
+              assert cmagic in (b'070701', b'070702'), f"Bad cpio magic at {pos}: {cmagic!r}"
+              mode = int(cpio_bytes[pos+14:pos+22], 16)
+              filesize = int(cpio_bytes[pos+54:pos+62], 16)
+              namesize = int(cpio_bytes[pos+94:pos+102], 16)
+              name = cpio_bytes[pos+110:pos+110+namesize-1].decode('utf-8', 'replace')
+              data_start = (pos + 110 + namesize + 3) & ~3
+              pos = (data_start + filesize + 3) & ~3
+              if name == 'TRAILER!!!':
+                  continue
+              name = os.path.normpath(name).lstrip('/')
+              if name != '.':
+                  entries[name] = (mode, cpio_bytes[data_start:data_start+filesize])
+
+          print(f"total cpio entries: {len(entries)}")
+
+          required = [
+              'system/bin/recovery',
+              'prop.default',
+              'system/bin/redwood_decrypt.sh',
+              'system/bin/twrp',
+              'system/bin/fastbootd',
+              'system/bin/adbd',
+          ]
+          missing = [r for r in required if r not in entries]
+          assert not missing, f"Missing required entries in vendor_ramdisk.img: {missing}"
+
+          for exe in ('system/bin/recovery', 'system/bin/redwood_decrypt.sh', 'system/bin/twrp'):
+              mode = entries[exe][0]
+              assert (mode & 0o111) != 0, f"{exe} is not executable (mode={oct(mode)})"
+
+          print("=== DT_NEEDED audit ===")
+          lib_map = {}
+          for k, (_m, _b) in entries.items():
+              if k.endswith('.so') and 'lib64/' in k:
+                  lib_map.setdefault(os.path.basename(k), (k, _b))
+
+          def read_needed(buf):
+              with tempfile.NamedTemporaryFile(delete=False) as tf:
+                  tf.write(buf)
+                  tname = tf.name
+              try:
+                  out = subprocess.run(['readelf', '-d', tname], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout
+                  return [
+                      line.split('[', 1)[1].split(']', 1)[0]
+                      for line in out.splitlines()
+                      if '(NEEDED)' in line and '[' in line and ']' in line
+                  ]
+              finally:
+                  os.unlink(tname)
+
+          cache = {}
+          audit_bins = [
+              'system/bin/recovery',
+              'system/bin/fastbootd',
+              'system/bin/adbd',
+              'system/bin/keystore2',
+              'vendor/bin/qseecomd',
+              'vendor/bin/hw/android.hardware.gatekeeper@1.0-service-qti',
+              'vendor/bin/hw/android.hardware.keymaster@4.1-service-qti',
+          ]
+          for bin_path in audit_bins:
+              if bin_path not in entries or entries[bin_path][1][:4] != b'\x7fELF':
+                  continue
+              seen, stack, miss = set(), [(bin_path, entries[bin_path][1])], set()
+              while stack:
+                  cur, buf = stack.pop()
+                  if cur in seen:
+                      continue
+                  seen.add(cur)
+                  if cur not in cache:
+                      cache[cur] = read_needed(buf)
+                  for lib in cache[cur]:
+                      if lib in lib_map:
+                          stack.append(lib_map[lib])
+                      else:
+                          miss.add(f"{lib} (via {cur})")
+              if miss:
+                  print(f"WARN {bin_path}: missing in ramdisk: {sorted(miss)}")
+              else:
+                  print(f"OK   {bin_path}")
+
+          print("VENDOR_RAMDISK CHECKS PASSED")
+          PY
+
+          mkdir -p "$ARTIFACT_DIR/ramdisk"
+          cp "$IMG" "$ARTIFACT_DIR/ramdisk/vendor_ramdisk.img"
+          (
+            cd "$ARTIFACT_DIR/ramdisk"
+            sha256sum vendor_ramdisk.img > vendor_ramdisk.img.sha256
+            ls -lh vendor_ramdisk.img
+            cat vendor_ramdisk.img.sha256
+          )
+
+      - name: Upload vendor_ramdisk.img artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: twrp-redwood-vendor_ramdisk
+          path: |
+            ${{ env.ARTIFACT_DIR }}/ramdisk/vendor_ramdisk.img
+            ${{ env.ARTIFACT_DIR }}/ramdisk/vendor_ramdisk.img.sha256
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Patch ROM vendor_boot.img with mktwrp.py
+        id: patch_vb
+        if: ${{ inputs.vendor_boot_url != '' }}
+        env:
+          VENDOR_BOOT_URL: ${{ inputs.vendor_boot_url }}
+          ANDROID_RELEASE: ${{ inputs.android_release }}
+          SECURITY_PATCH: ${{ inputs.security_patch }}
+          VENDOR_SECURITY_PATCH: ${{ inputs.vendor_security_patch }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$ARTIFACT_DIR/vendor_boot"
+          ROM_VB="$TWRP_DIR/rom-vendor_boot.img"
+          curl -fSL --retry 3 "$VENDOR_BOOT_URL" -o "$ROM_VB"
+          MAGIC=$(head -c 8 "$ROM_VB" | tr -d '\0')
+          if [ "$MAGIC" != "VNDRBOOT" ]; then
+            echo "::error::Downloaded file is not a vendor_boot.img (magic='$MAGIC')"
+            exit 1
+          fi
+          ARGS=()
+          [ -n "$ANDROID_RELEASE" ] && ARGS+=(--release "$ANDROID_RELEASE")
+          [ -n "$SECURITY_PATCH" ] && ARGS+=(--patch "$SECURITY_PATCH")
+          [ -n "$VENDOR_SECURITY_PATCH" ] && ARGS+=(--vendor-patch "$VENDOR_SECURITY_PATCH")
+          cd "$TWRP_DIR"
+          LZ4="$(command -v lz4)" python3 device/xiaomi/redwood/tools/mktwrp.py \
+            "$ROM_VB" \
+            "$ARTIFACT_DIR/ramdisk/vendor_ramdisk.img" \
+            -o "$ARTIFACT_DIR/vendor_boot/twrp-vendor_boot.img" \
+            "${ARGS[@]}"
+
+          python3 - "$ARTIFACT_DIR/vendor_boot/twrp-vendor_boot.img" <<'PY'
+          import struct, sys
+          data = open(sys.argv[1], 'rb').read()
+          magic, ver, page, _, _, rd_sz, _, _, _, hdr_sz, dtb_sz, _ = struct.unpack_from('<8s5I2048sI16s2IQ', data)
+          assert magic == b'VNDRBOOT', f"Bad magic: {magic!r}"
+          assert ver == 3, f"Expected vendor_boot v3, got {ver}"
+          assert dtb_sz > 0 and rd_sz > 0, "Empty ramdisk or dtb!"
+          assert len(data) <= 100663296, f"Image too big: {len(data)}"
+          print(f"OK twrp-vendor_boot.img v{ver} page={page} rd={rd_sz} dtb={dtb_sz} total={len(data)} bytes")
+          PY
+
+          (
+            cd "$ARTIFACT_DIR/vendor_boot"
+            sha256sum twrp-vendor_boot.img > twrp-vendor_boot.img.sha256
+            ls -lh twrp-vendor_boot.img
+            cat twrp-vendor_boot.img.sha256
+          )
+          echo "has_vendor_boot=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload twrp-vendor_boot.img artifact
+        if: ${{ steps.patch_vb.outputs.has_vendor_boot == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: twrp-redwood-vendor_boot
+          path: |
+            ${{ env.ARTIFACT_DIR }}/vendor_boot/twrp-vendor_boot.img
+            ${{ env.ARTIFACT_DIR }}/vendor_boot/twrp-vendor_boot.img.sha256
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Push build output to Telegram bot
+        if: always()
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          JOB_STATUS: ${{ job.status }}
+          TREE_SHA: ${{ needs.preflight.outputs.tree_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TG_BOT_TOKEN:-}" ] || [ -z "${TG_CHAT_ID:-}" ]; then
+            echo "Telegram secrets not configured; skipping bot upload."
+            exit 0
+          fi
+
+          API_BASE="https://api.telegram.org/bot${TG_BOT_TOKEN}"
+          MAX_BYTES=$((49 * 1024 * 1024))
+
+          send_msg() {
+            curl -fsS -o /dev/null \
+              "${API_BASE}/sendMessage" \
+              --data-urlencode "chat_id=${TG_CHAT_ID}" \
+              --data-urlencode "text=$1" \
+              --data-urlencode "disable_web_page_preview=true"
+          }
+
+          send_file() {
+            local file="$1"
+            local caption="$2"
+            local name size part total idx
+            name=$(basename "$file")
+            size=$(stat -c%s "$file")
+            if [ "$size" -le "$MAX_BYTES" ]; then
+              curl -fsS --http1.1 --connect-timeout 30 --max-time 300 --retry 3 --retry-delay 5 -o /dev/null \
+                -F "chat_id=${TG_CHAT_ID}" \
+                -F "document=@${file}" \
+                -F "caption=${caption}" \
+                "${API_BASE}/sendDocument"
+            else
+              local split_dir
+              split_dir=$(mktemp -d)
+              split -b 45m -d -a 2 "$file" "${split_dir}/${name}.part"
+              total=$(find "$split_dir" -type f | wc -l)
+              idx=0
+              for part in "${split_dir}/${name}.part"*; do
+                idx=$((idx + 1))
+                curl -fsS --http1.1 --connect-timeout 30 --max-time 300 --retry 3 --retry-delay 5 -o /dev/null \
+                  -F "chat_id=${TG_CHAT_ID}" \
+                  -F "document=@${part}" \
+                  -F "caption=${caption} [${idx}/${total}]" \
+                  "${API_BASE}/sendDocument"
+              done
+              rm -rf "$split_dir"
+              send_msg "Reassemble ${name}: cat ${name}.part* > ${name}"
+            fi
+          }
+
+          HEADER="TWRP redwood (twrp-16.0) Builder Run #${GITHUB_RUN_NUMBER} (tree ${TREE_SHA}) — ${JOB_STATUS}"
+          UPLOADED=0
+
+          if [ -n "${ARTIFACT_DIR:-}" ] && [ -f "${ARTIFACT_DIR}/ramdisk/vendor_ramdisk.img" ]; then
+            SHA=$(sha256sum "${ARTIFACT_DIR}/ramdisk/vendor_ramdisk.img" | awk '{print $1}')
+            SIZE_MB=$(awk -v b="$(stat -c%s "${ARTIFACT_DIR}/ramdisk/vendor_ramdisk.img")" 'BEGIN{printf "%.2f", b/1048576}')
+            CAPTION="${HEADER}"$'\n'"vendor_ramdisk.img (${SIZE_MB} MiB)"$'\n'"sha256: ${SHA}"
+            if send_file "${ARTIFACT_DIR}/ramdisk/vendor_ramdisk.img" "$CAPTION"; then
+              UPLOADED=$((UPLOADED + 1))
+            else
+              echo "::warning::Failed to upload vendor_ramdisk.img to Telegram"
+            fi
+          fi
+
+          if [ -n "${ARTIFACT_DIR:-}" ] && [ -f "${ARTIFACT_DIR}/vendor_boot/twrp-vendor_boot.img" ]; then
+            SHA=$(sha256sum "${ARTIFACT_DIR}/vendor_boot/twrp-vendor_boot.img" | awk '{print $1}')
+            SIZE_MB=$(awk -v b="$(stat -c%s "${ARTIFACT_DIR}/vendor_boot/twrp-vendor_boot.img")" 'BEGIN{printf "%.2f", b/1048576}')
+            CAPTION="${HEADER}"$'\n'"twrp-vendor_boot.img (${SIZE_MB} MiB)"$'\n'"sha256: ${SHA}"$'\n'"Back up original vendor_boot.img before flashing!"
+            if send_file "${ARTIFACT_DIR}/vendor_boot/twrp-vendor_boot.img" "$CAPTION"; then
+              UPLOADED=$((UPLOADED + 1))
+            else
+              echo "::warning::Failed to upload twrp-vendor_boot.img to Telegram"
+            fi
+          fi
+
+          if [ "$UPLOADED" -eq 0 ]; then
+            send_msg "${HEADER}"$'\n'"No images uploaded to Telegram."$'\n'"${RUN_URL}" || echo "::warning::Failed to send Telegram status message"
+          elif [ "$JOB_STATUS" != "success" ]; then
+            send_msg "${HEADER}"$'\n'"Note: a later step failed (check logs)."$'\n'"${RUN_URL}" || echo "::warning::Failed to send Telegram status message"
+          fi
+
+      - name: Write build summary
+        env:
+          TREE_URL: ${{ needs.preflight.outputs.tree_url }}
+          TREE_BRANCH: ${{ needs.preflight.outputs.tree_branch }}
+          TREE_SHA: ${{ needs.preflight.outputs.tree_sha }}
+        run: |
+          {
+            echo "## TWRP Build Summary (\`redwood\`, \`twrp-16.0\`)"
+            echo "- Device tree: \`${TREE_URL}\` @ \`${TREE_BRANCH}\` (\`${TREE_SHA}\`)"
+            echo ""
+            echo "### \`vendor_ramdisk.img\`"
+            echo '```'
+            cat "$ARTIFACT_DIR/ramdisk/vendor_ramdisk.img.sha256"
+            echo '```'
+            if [ -f "$ARTIFACT_DIR/vendor_boot/twrp-vendor_boot.img.sha256" ]; then
+              echo ""
+              echo "### \`twrp-vendor_boot.img\`"
+              echo '```'
+              cat "$ARTIFACT_DIR/vendor_boot/twrp-vendor_boot.img.sha256"
+              echo '```'
+              echo ""
+              echo "> **Reminder:** Back up your ROM's original \`vendor_boot.img\` before flashing \`vendor_boot_<slot>\`."
+            else
+              echo ""
+              echo "Patch this \`vendor_ramdisk.img\` into your ROM's own \`vendor_boot.img\` using \`tools/mktwrp.py\` (do **not** flash a bare \`out/.../vendor_boot.img\` without dtb/modules)."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: ${{ inputs.upload_release }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          REPO: ${{ github.repository }}
+          TREE_URL: ${{ needs.preflight.outputs.tree_url }}
+          TREE_SHA: ${{ needs.preflight.outputs.tree_sha }}
+        run: |
+          set -euo pipefail
+          ls -lh release-files
+          gh release create "$RELEASE_TAG" release-files/* \
+            --repo "$REPO" \
+            --title "TWRP redwood (${RELEASE_TAG})" \
+            --notes "Built from \`${TREE_URL}\` (\`${TREE_SHA}\`) on \`twrp-16.0\`. Keep your ROM's original \`vendor_boot.img\` backed up before flashing."

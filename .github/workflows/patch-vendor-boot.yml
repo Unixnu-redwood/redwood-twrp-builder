@@ -1,0 +1,231 @@
+# Fast standalone patcher: merges an already-built TWRP vendor_ramdisk.img into your ROM's vendor_boot.img
+# Runs in ~30 seconds (no full TWRP rebuild required!).
+name: Patch vendor_boot.img (mktwrp)
+
+on:
+  workflow_dispatch:
+    inputs:
+      vendor_boot_url:
+        description: "Direct URL to your installed ROM's vendor_boot.img (required)"
+        required: true
+        type: string
+      android_release:
+        description: "Optional override for ro.build.version.release (mktwrp --release, e.g. 17)"
+        required: false
+        type: string
+        default: ""
+      security_patch:
+        description: "Optional override for ro.build.version.security_patch (mktwrp --patch, e.g. 2026-12-05)"
+        required: false
+        type: string
+        default: ""
+      vendor_security_patch:
+        description: "Optional override for ro.vendor.build.security_patch (mktwrp --vendor-patch)"
+        required: false
+        type: string
+        default: ""
+      vendor_ramdisk_url:
+        description: "Optional direct URL to vendor_ramdisk.img (blank = latest Build TWRP artifact)"
+        required: false
+        type: string
+        default: ""
+      run_id:
+        description: "Optional Build TWRP (redwood) run ID to pull vendor_ramdisk.img from"
+        required: false
+        type: string
+        default: ""
+      device_tree_url:
+        description: "TWRP device tree git URL (for tools/mktwrp.py)"
+        required: false
+        type: string
+        default: "https://github.com/sileshn/android_device_xiaomi_redwood-twrp.git"
+      device_tree_branch:
+        description: "TWRP device tree branch"
+        required: false
+        type: string
+        default: "twrp-16.0"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  patch:
+    name: Patch vendor_boot.img with mktwrp.py
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Install lz4
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lz4 curl python3
+
+      - name: Clone TWRP device tree (for tools/mktwrp.py)
+        env:
+          TREE_URL: ${{ inputs.device_tree_url || 'https://github.com/sileshn/android_device_xiaomi_redwood-twrp.git' }}
+          TREE_BRANCH: ${{ inputs.device_tree_branch || 'twrp-16.0' }}
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          git clone --depth=1 --branch "$TREE_BRANCH" "$TREE_URL" device_tree
+          test -f device_tree/tools/mktwrp.py
+          python3 -m py_compile device_tree/tools/mktwrp.py
+          echo "Loaded mktwrp.py from ${TREE_URL} @ ${TREE_BRANCH} ($(git -C device_tree rev-parse --short=7 HEAD))"
+
+      - name: Fetch vendor_ramdisk.img
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RAMDISK_URL: ${{ inputs.vendor_ramdisk_url }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p work out
+          if [ -n "$RAMDISK_URL" ]; then
+            echo "Downloading vendor_ramdisk.img from URL..."
+            curl -fSL --retry 3 "$RAMDISK_URL" -o work/vendor_ramdisk.img
+          else
+            if [ -z "$RUN_ID" ]; then
+              RUN_ID=$(gh run list --repo "$REPO" --workflow build-twrp.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+            fi
+            if [ -z "$RUN_ID" ]; then
+              echo "::error::No successful Build TWRP (redwood) run found. Pass vendor_ramdisk_url or run_id."
+              exit 1
+            fi
+            echo "Downloading twrp-redwood-vendor_ramdisk artifact from run ${RUN_ID}..."
+            gh run download "$RUN_ID" --repo "$REPO" --name twrp-redwood-vendor_ramdisk --dir work
+          fi
+          test -s work/vendor_ramdisk.img
+          ls -lh work/vendor_ramdisk.img
+          sha256sum work/vendor_ramdisk.img
+
+      - name: Download ROM vendor_boot.img and run mktwrp.py
+        id: patch_vb
+        env:
+          VENDOR_BOOT_URL: ${{ inputs.vendor_boot_url }}
+          ANDROID_RELEASE: ${{ inputs.android_release }}
+          SECURITY_PATCH: ${{ inputs.security_patch }}
+          VENDOR_SECURITY_PATCH: ${{ inputs.vendor_security_patch }}
+        run: |
+          set -euo pipefail
+          curl -fSL --retry 3 "$VENDOR_BOOT_URL" -o work/rom-vendor_boot.img
+          ls -lh work/rom-vendor_boot.img
+          MAGIC=$(head -c 8 work/rom-vendor_boot.img | tr -d '\0')
+          if [ "$MAGIC" != "VNDRBOOT" ]; then
+            echo "::error::Downloaded file is not a vendor_boot.img (magic='$MAGIC')"
+            exit 1
+          fi
+
+          ARGS=()
+          [ -n "$ANDROID_RELEASE" ] && ARGS+=(--release "$ANDROID_RELEASE")
+          [ -n "$SECURITY_PATCH" ] && ARGS+=(--patch "$SECURITY_PATCH")
+          [ -n "$VENDOR_SECURITY_PATCH" ] && ARGS+=(--vendor-patch "$VENDOR_SECURITY_PATCH")
+
+          LZ4="$(command -v lz4)" python3 device_tree/tools/mktwrp.py \
+            work/rom-vendor_boot.img \
+            work/vendor_ramdisk.img \
+            -o out/twrp-vendor_boot.img \
+            "${ARGS[@]}"
+
+          # Verify output v3 header, non-empty ramdisk/dtb, and partition size budget
+          python3 - out/twrp-vendor_boot.img <<'PY'
+          import struct, sys
+          data = open(sys.argv[1], 'rb').read()
+          magic, ver, page, _, _, rd_sz, _, _, _, hdr_sz, dtb_sz, _ = struct.unpack_from('<8s5I2048sI16s2IQ', data)
+          assert magic == b'VNDRBOOT', f"Bad magic: {magic!r}"
+          assert ver == 3, f"Expected vendor_boot v3, got {ver}"
+          assert dtb_sz > 0 and rd_sz > 0, "Empty ramdisk or dtb!"
+          assert len(data) <= 100663296, f"Image too big: {len(data)}"
+          print(f"OK twrp-vendor_boot.img v{ver} page={page} rd={rd_sz} dtb={dtb_sz} total={len(data)} bytes")
+          PY
+
+          (
+            cd out
+            sha256sum twrp-vendor_boot.img > twrp-vendor_boot.img.sha256
+            ls -lh twrp-vendor_boot.img
+            cat twrp-vendor_boot.img.sha256
+          )
+          echo "patched=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload twrp-vendor_boot.img artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: twrp-redwood-vendor_boot
+          path: |
+            out/twrp-vendor_boot.img
+            out/twrp-vendor_boot.img.sha256
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Push twrp-vendor_boot.img to Telegram bot
+        if: always()
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          JOB_STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TG_BOT_TOKEN:-}" ] || [ -z "${TG_CHAT_ID:-}" ]; then
+            echo "Telegram secrets not configured; skipping bot upload."
+            exit 0
+          fi
+
+          API_BASE="https://api.telegram.org/bot${TG_BOT_TOKEN}"
+          MAX_BYTES=$((49 * 1024 * 1024))
+
+          send_msg() {
+            curl -fsS -o /dev/null \
+              "${API_BASE}/sendMessage" \
+              --data-urlencode "chat_id=${TG_CHAT_ID}" \
+              --data-urlencode "text=$1" \
+              --data-urlencode "disable_web_page_preview=true"
+          }
+
+          if [ -f out/twrp-vendor_boot.img ]; then
+            SHA=$(sha256sum out/twrp-vendor_boot.img | awk '{print $1}')
+            SIZE=$(stat -c%s out/twrp-vendor_boot.img)
+            SIZE_MB=$(awk -v b="$SIZE" 'BEGIN{printf "%.2f", b/1048576}')
+            CAPTION="TWRP patcher (mktwrp) Run #${GITHUB_RUN_NUMBER} — ${JOB_STATUS}"$'\n'"twrp-vendor_boot.img (${SIZE_MB} MiB)"$'\n'"sha256: ${SHA}"$'\n'"Back up original vendor_boot.img before flashing!"
+            if [ "$SIZE" -le "$MAX_BYTES" ]; then
+              curl -fsS -o /dev/null \
+                -F "chat_id=${TG_CHAT_ID}" \
+                -F "document=@out/twrp-vendor_boot.img" \
+                -F "caption=${CAPTION}" \
+                "${API_BASE}/sendDocument" || echo "::warning::Telegram upload failed"
+            else
+              SPLIT_DIR=$(mktemp -d)
+              split -b 45m -d -a 2 out/twrp-vendor_boot.img "${SPLIT_DIR}/twrp-vendor_boot.img.part"
+              TOTAL=$(find "$SPLIT_DIR" -type f | wc -l)
+              IDX=0
+              for PART in "${SPLIT_DIR}/twrp-vendor_boot.img.part"*; do
+                IDX=$((IDX + 1))
+                curl -fsS -o /dev/null \
+                  -F "chat_id=${TG_CHAT_ID}" \
+                  -F "document=@${PART}" \
+                  -F "caption=${CAPTION} [${IDX}/${TOTAL}]" \
+                  "${API_BASE}/sendDocument" || echo "::warning::Telegram part upload failed"
+              done
+              rm -rf "$SPLIT_DIR"
+              send_msg "Reassemble twrp-vendor_boot.img: cat twrp-vendor_boot.img.part* > twrp-vendor_boot.img" || true
+            fi
+          else
+            send_msg "TWRP patcher (mktwrp) Run #${GITHUB_RUN_NUMBER} — ${JOB_STATUS}"$'\n'"No twrp-vendor_boot.img produced."$'\n'"${RUN_URL}" || true
+          fi
+
+      - name: Write patch summary
+        run: |
+          {
+            echo "## Patched \`twrp-vendor_boot.img\`"
+            echo '```'
+            cat out/twrp-vendor_boot.img.sha256
+            echo '```'
+            echo ""
+            echo "### Flash (keep your original ROM \`vendor_boot.img\` backed up!)"
+            echo '```bash'
+            echo "fastboot getvar current-slot"
+            echo "fastboot flash vendor_boot_<slot> twrp-vendor_boot.img"
+            echo "fastboot reboot recovery"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
